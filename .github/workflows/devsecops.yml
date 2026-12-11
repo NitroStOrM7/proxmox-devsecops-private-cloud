@@ -82,9 +82,26 @@ jobs:
     needs: [security-gates, slsa-provenance]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Download Signed IaC Bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: proxmox-iac-bundle
+          path: ./verified-dist
+
+      - name: Verify SLSA L3 Provenance Gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh attestation verify ./verified-dist/proxmox-iac-bundle.tar.gz \
+            --owner ${{ github.repository_owner }} \
+            --signer-workflow ${{ github.repository }}/.github/workflows/slsa-attest.yml
 
       - name: Connect to Tailscale
         uses: tailscale/github-action@v3
