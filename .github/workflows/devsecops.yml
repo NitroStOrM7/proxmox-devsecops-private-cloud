@@ -42,7 +42,7 @@ jobs:
           python3 -m venv /tmp/checkov-venv
           /tmp/checkov-venv/bin/pip install checkov
           set +e
-          /tmp/checkov-venv/bin/checkov -d terraform --external-checks-dir policies --check CKV_PROXMOX_1,CKV_PROXMOX_2 -o cli -o json --output-file-path console,.
+          /tmp/checkov-venv/bin/checkov -d terraform --external-checks-dir policies --check CKV_PROXMOX_1,CKV_PROXMOX_2 -o cli -o json --output-file-path console,results_json.json
           CHECKOV_EXIT=$?
           set -e
           python3 scripts/checkov_to_oscal.py results_json.json oscal-assessment-results.json
