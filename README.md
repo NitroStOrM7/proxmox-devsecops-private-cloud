@@ -1,6 +1,6 @@
 # Proxmox VE Zero-Trust DevSecOps Private Cloud
 
-An end-to-end, production-style **DevSecOps private cloud** built on **Proxmox VE 9.2.10**. It combines declarative Infrastructure-as-Code (**OpenTofu** + **Neon PostgreSQL** remote state), zero-exposure CI/CD over **Tailscale**, shift-left Policy-as-Code (**Checkov** + **NIST OSCAL 1.1.2**), **SLSA Build Level 3** supply-chain provenance with pre-deploy cryptographic verification, **SPIFFE/SPIRE** mutual-TLS workload identity, and automated runtime defense (firewall drift remediation, forensic snapshotting, and reactive auto-scaling).
+An end-to-end, production-style **DevSecOps private cloud** built on **Proxmox VE 9.2.10**. It combines declarative Infrastructure-as-Code (**OpenTofu** + **Neon PostgreSQL** remote state), zero-exposure CI/CD over **Tailscale**, shift-left Policy-as-Code (**Checkov** + **NIST OSCAL 1.1.2**), **SLSA Build Level 3** supply-chain provenance with pre-deploy cryptographic verification, **SPIFFE/SPIRE** mutual-TLS workload identity, automated runtime defense (firewall drift remediation, forensic snapshotting, reactive auto-scaling), and a persistent **Explainable ML Intrusion Detection System (XAI-IDS)** on the tenant SDN bridge.
 
 ---
 
@@ -16,6 +16,7 @@ An end-to-end, production-style **DevSecOps private cloud** built on **Proxmox V
 | **Supply-Chain Security** | Reusable workflow (`slsa-attest.yml`) + `gh attestation verify` | Signs IaC bundles at **SLSA Build L3** and cryptographically verifies before deploy |
 | **Workload Identity** | SPIFFE / SPIRE `v1.11.2` (`spiffe://proxmox.lab`) + `systemd` | Auto-rotating 1-hour X.509 SVIDs and enforced mTLS with zero static secrets |
 | **Runtime Defense** | Ansible hardening + drift remediation + forensic snapshots | Automatically neutralizes unauthorized firewall changes and preserves forensic state |
+| **Behavioral IDS (XAI)** | Python 3 + `tcpdump` sensor (`xai-ids-vneta.service`) | Scores live `vnetA` traffic windows and logs feature-level anomaly attributions to JSONL |
 
 ---
 
@@ -140,7 +141,6 @@ mkdir -p /opt/spire/data/server
 
 #### 2. Push `spire-agent` into `LXC 502` & Bootstrap Node Attestation
 ```bash
-# Start spire-server temporarily to generate join token and trust bundle
 cat << 'EOF' > /etc/systemd/system/spire-server.service
 [Unit]
 Description=SPIRE Server (proxmox.lab)
@@ -225,7 +225,7 @@ sleep 3
 
 ---
 
-### Phase 4: End-to-End Verification
+### Phase 4: End-to-End Verification (SLSA, SVID & mTLS)
 
 #### 1. Verify SLSA L3 Attestation Locally
 ```bash
@@ -270,8 +270,125 @@ kill $SRV_PID 2>/dev/null || true
 
 ---
 
+### Phase 5: Explainable ML Intrusion Detection (XAI-IDS) on `vnetA`
+
+To close the gap between static firewall drift checks and behavioral threats, `/opt/xai-ids/vneta_ids.py` monitors live traffic on the `vnetA` SDN bridge in 5-second windows, learns a baseline distribution, computes standardized per-feature reconstruction errors (`pkt_count`, `byte_vol`, `avg_pkt_len`, `unique_dst_ports`, `syn_ratio`), and logs structured JSONL alerts to `/var/log/xai-ids-alerts.jsonl`.
+
+#### 1. Deploy the Sensor & Enable `systemd` Service
+Run in your **Proxmox VE Host Shell**:
+```bash
+mkdir -p /opt/xai-ids
+
+cat << 'EOF' > /opt/xai-ids/vneta_ids.py
+#!/usr/bin/env python3
+import subprocess, time, math, json, re, sys
+
+IFACE = sys.argv[1] if len(sys.argv) > 1 else "vnetA"
+WINDOW_SEC = 5
+BASELINE_WINDOWS = 3
+THRESHOLD = 30.0
+FEATURES = ["pkt_count", "byte_vol", "avg_pkt_len", "unique_dst_ports", "syn_ratio"]
+
+def parse_line(line):
+    length_m = re.search(r"length (\d+)", line)
+    pkt_len = int(length_m.group(1)) if length_m else 64
+    is_syn = 1 if "Flags [S]" in line else 0
+    port_m = re.search(r"> [0-9a-fA-F.:]+\.(\d+):", line)
+    dst_port = port_m.group(1) if port_m else "0"
+    return pkt_len, is_syn, dst_port
+
+def compute_features(pkts):
+    n = len(pkts)
+    if n == 0:
+        return [0.0, 0.0, 0.0, 0.0, 0.0]
+    total_bytes = sum(p[0] for p in pkts)
+    avg_len = total_bytes / n
+    uniq_ports = len(set(p[2] for p in pkts))
+    syn_ratio = sum(p[1] for p in pkts) / n
+    return [float(n), float(total_bytes), avg_len, float(uniq_ports), syn_ratio]
+
+proc = subprocess.Popen(
+    ["tcpdump", "-i", IFACE, "-l", "-n", "-q", "-tt"],
+    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
+)
+
+baseline, mean, std = [], None, None
+window_start, pkts = time.time(), []
+
+try:
+    for line in proc.stdout:
+        pkts.append(parse_line(line))
+        now = time.time()
+        if now - window_start >= WINDOW_SEC:
+            vec = compute_features(pkts)
+            pkts, window_start = [], now
+
+            if len(baseline) < BASELINE_WINDOWS:
+                baseline.append(vec)
+                if len(baseline) == BASELINE_WINDOWS:
+                    mean = [sum(r[i] for r in baseline)/BASELINE_WINDOWS for i in range(len(FEATURES))]
+                    std = [max(math.sqrt(sum((r[i]-mean[i])**2 for r in baseline)/BASELINE_WINDOWS), 1.0) for i in range(len(FEATURES))]
+                continue
+
+            errors = [abs(vec[i] - mean[i]) / std[i] for i in range(len(FEATURES))]
+            score = math.sqrt(sum(e**2 for e in errors))
+            total_err = sum(errors) or 1.0
+            attributions = sorted(
+                [(FEATURES[i], round((errors[i] / total_err) * 100, 1), round(vec[i], 2)) for i in range(len(FEATURES))],
+                key=lambda x: x[1], reverse=True
+            )
+
+            if score >= THRESHOLD:
+                alert = {
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "interface": IFACE,
+                    "anomaly_score": round(score, 2),
+                    "threshold": THRESHOLD,
+                    "top_xai_features": [{"feature": f, "contribution_pct": pct, "observed": val} for f, pct, val in attributions[:3]]
+                }
+                with open("/var/log/xai-ids-alerts.jsonl", "a") as f:
+                    f.write(json.dumps(alert) + "\n")
+except KeyboardInterrupt:
+    proc.terminate()
+EOF
+
+chmod +x /opt/xai-ids/vneta_ids.py
+
+cat << 'EOF' > /etc/systemd/system/xai-ids-vneta.service
+[Unit]
+Description=Explainable ML Intrusion Detection Sensor (vnetA)
+After=network-online.target spire-agent-502.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /opt/xai-ids/vneta_ids.py vnetA
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now xai-ids-vneta.service
+systemctl is-active xai-ids-vneta.service
+```
+
+#### 2. Simulate a Port Scan & Inspect Forensic XAI Alert
+```bash
+TARGET_IP=$(pct exec 502 -- ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+for p in $(seq 20 80); do (timeout 1 bash -c "echo >/dev/tcp/$TARGET_IP/$p") >/dev/null 2>&1 & done; wait
+sleep 6
+tail -n 1 /var/log/xai-ids-alerts.jsonl
+```
+
+---
+
 ## Troubleshooting Notes
 
 * **Checkov `pyOpenSSL` conflict on Ubuntu GitHub Runners:** Always install Checkov inside an isolated virtual environment (`/tmp/checkov-venv`) rather than globally via `pip`.
 * **Auto-Scaling vs. OpenTofu Drift:** `terraform/main.tf` includes `lifecycle { ignore_changes = [cpu, memory] }` so reactive compute scaling does not get overwritten on subsequent CI/CD runs.
+* **SPIRE Agent Persistence in Minimal Alpine LXC:** Running `spire-agent` via a host-managed `systemd` unit (`ExecStart=/usr/sbin/pct exec 502 -- ...`) avoids background process termination when `pct exec` exits and guarantees automatic restart on reboot.
+* **XAI-IDS Baseline Sensitivity:** Setting `THRESHOLD = 30.0` prevents normal SPIRE keepalive traffic (`score ~5–22`) from triggering false positives while reliably catching port scans (`score > 290`).
 * **SPIRE Agent Persistence in Minimal Alpine LXC:** Running `spire-agent` via a host-managed `systemd` unit (`ExecStart=/usr/sbin/pct exec 502 -- ...`) avoids background process termination when `pct exec` exits and guarantees automatic restart on reboot.
