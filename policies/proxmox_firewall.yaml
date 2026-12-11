@@ -1,0 +1,11 @@
+metadata:
+  id: "CKV_PROXMOX_2"
+  name: "Ensure Proxmox LXC network interfaces have the firewall enabled"
+  category: "NETWORKING"
+definition:
+  cond_type: "attribute"
+  resource_types:
+    - "proxmox_virtual_environment_container"
+  attribute: "network_interface.firewall"
+  operator: "equals"
+  value: true
