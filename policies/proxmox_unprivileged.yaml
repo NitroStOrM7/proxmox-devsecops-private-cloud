@@ -1,0 +1,11 @@
+metadata:
+  id: "CKV_PROXMOX_1"
+  name: "Ensure Proxmox LXC containers run in unprivileged mode"
+  category: "GENERAL_SECURITY"
+definition:
+  cond_type: "attribute"
+  resource_types:
+    - "proxmox_virtual_environment_container"
+  attribute: "unprivileged"
+  operator: "equals"
+  value: true
