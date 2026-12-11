@@ -1,70 +1,21 @@
-# Proxmox DevSecOps Private Cloud
+# Proxmox VE Zero-Trust DevSecOps Private Cloud
 
-A fully automated, declarative DevSecOps pipeline for provisioning, hardening, and auditing isolated multi-tenant workloads on **Proxmox VE**. Built with **OpenTofu**, **Ansible**, **GitHub Actions**, **Tailscale**, **Neon PostgreSQL**, and **Checkov**, featuring automated **NIST OSCAL 1.1.2** compliance reporting on every pipeline run.
-
----
-
-## Architecture Overview
-
-```text
-GitHub PR / Push (main)
-       │
-       ▼
-┌──────────────────────────────────────────────────────────┐
-│ Job 1: Static Security & Lint Gates (Runs on PR & Push)  │
-│  1. Secret Scanning       → Gitleaks                     │
-│  2. IaC Hygiene           → tofu fmt -check / validate   │
-│  3. Playbook Linting      → ansible-lint                 │
-│  4. Policy-as-Code        → Checkov (CKV_PROXMOX_1, _2)  │
-│  5. Continuous Compliance → NIST OSCAL 1.1.2 Artifact    │
-└──────────────────────────┬───────────────────────────────┘
-                           │ (Blocked if any gate fails)
-                           ▼ (main branch only)
-┌──────────────────────────────────────────────────────────┐
-│ Job 2: Deploy & Harden via Tailscale                     │
-│  1. Ephemeral VPN Tunnel  → Tailscale GitHub Action      │
-│  2. Stateful IaC Apply    → OpenTofu + Neon Postgres     │
-│  3. Post-Deploy Hardening → Ansible (Proxmox API)        │
-└──────────────────────────┬───────────────────────────────┘
-                           │
-                           ▼
-┌──────────────────────────────────────────────────────────┐
-│ Proxmox VE Private Cloud                                 │
-│  • SDN Simple Zone (tenantz) → VNet (vnetA, L2 isolated) │
-│  • Subnet 10.10.1.0/24 (SNAT) + Resource Pool (tenant-a) │
-│  • Unprivileged Alpine LXC 502 (Firewall Enforced)       │
-└──────────────────────────────────────────────────────────┘
-```
+An end-to-end, production-style **DevSecOps private cloud** built on **Proxmox VE 9.2.10**. It combines declarative Infrastructure-as-Code (**OpenTofu** + **Neon PostgreSQL** remote state), zero-exposure CI/CD over **Tailscale**, shift-left Policy-as-Code (**Checkov** + **NIST OSCAL 1.1.2**), **SLSA Build Level 3** supply-chain provenance with pre-deploy cryptographic verification, **SPIFFE/SPIRE** mutual-TLS workload identity, and automated runtime defense (firewall drift remediation, forensic snapshotting, and reactive auto-scaling).
 
 ---
 
-## Key Capabilities
+## Architecture & Capabilities
 
-### 1. Shift-Left Security & Policy-as-Code Gates
-Every Pull Request and push to `main` is gated by automated static analysis before any credentials are used or infrastructure is touched:
-* **Secret Scanning (`Gitleaks`):** Blocks commits containing hardcoded API tokens, keys, or credentials.
-* **IaC & Playbook Validation:** Enforces formatting and syntax checks via `tofu fmt -check`, `tofu validate`, and `ansible-lint`.
-* **Custom Checkov Policies (`policies/`):** Enforces Proxmox-specific security baselines on `proxmox_virtual_environment_container` resources:
-  * `CKV_PROXMOX_1`: Requires `unprivileged = true` to enforce user-namespace isolation.
-  * `CKV_PROXMOX_2`: Requires `firewall = true` on all container network interfaces.
-* **Live Proof:** See the open demo Pull Request in this repository showing `CKV_PROXMOX_1` automatically blocking an insecure `unprivileged = false` change while skipping deployment.
-
-### 2. Continuous Compliance-as-Code (NIST OSCAL 1.1.2)
-Rather than relying on static compliance tables, `scripts/checkov_to_oscal.py` parses Checkov's JSON output on every run—pass or fail—and generates a machine-readable **NIST OSCAL 1.1.2 `assessment-results`** report uploaded as a GitHub Actions artifact (`oscal-assessment-results`).
-
-| Checkov Rule | Security Requirement | NIST SP 800-53 Control |
+| Layer | Implementation | Security / Engineering Outcome |
 | :--- | :--- | :--- |
-| `CKV_PROXMOX_1` | Unprivileged LXC container isolation | **AC-6** (Least Privilege) |
-| `CKV_PROXMOX_2` | LXC network interface firewall enabled | **SC-7** (Boundary Protection) |
-
-### 3. Stateful Declarative Infrastructure & Remote Locking
-* **OpenTofu + `bpg/proxmox`:** Declaratively manages the Proxmox SDN stack (`tenantz` zone, `vnetA` with `isolate_ports = true`, `10.10.1.0/24` SNAT subnet), the `tenant-a` resource pool, and `LXC 502` (`tenant-iac-01`).
-* **Neon PostgreSQL Backend (`pg`):** Stores OpenTofu state remotely with automatic state locking, enabling idempotent, repeatable runs from ephemeral GitHub Actions runners.
-* **Drift-Aware Lifecycle:** Uses `lifecycle { ignore_changes = [cpu, memory] }` on `LXC 502` so reactive auto-scaling does not conflict with declarative IaC plans.
-
-### 4. Zero-Exposure CI/CD Networking & Hardening
-* **Tailscale Mesh Tunnel:** GitHub Actions runners join the private Tailnet ephemerally to reach the Proxmox API without exposing port `8006` to the public internet.
-* **Ansible Post-Provisioning:** Executes `ansible/harden_tenant.yml` directly against the Proxmox API to apply tenant-level firewall rules and baseline hardening.
+| **Multi-Tenant Isolation** | Proxmox SDN (`vnetA`, `10.10.1.0/24`) + Pool RBAC (`tenant-a@pve`) | Strict tenant isolation with zero host-level visibility or cross-tenant L2 access |
+| **IaC & Remote State** | OpenTofu (`terraform/main.tf`) + Neon PostgreSQL backend | Declarative provisioning with state locking and auto-scale drift protection (`ignore_changes`) |
+| **Zero-Exposure CI/CD** | GitHub Actions + Tailscale ephemeral runner join | Deploys and hardens private Proxmox nodes with zero public ports exposed |
+| **Shift-Left Policy-as-Code** | Gitleaks, `tofu validate`, `ansible-lint`, custom Checkov (`CKV_PROXMOX_1/2`) | Fails closed on PRs violating least privilege (`AC-6`) or network isolation (`SC-7`) |
+| **Continuous Compliance** | `scripts/checkov_to_oscal.py` → NIST OSCAL 1.1.2 JSON | Emits machine-readable `assessment-results` artifacts on every pipeline run |
+| **Supply-Chain Security** | Reusable workflow (`slsa-attest.yml`) + `gh attestation verify` | Signs IaC bundles at **SLSA Build L3** and cryptographically verifies before deploy |
+| **Workload Identity** | SPIFFE / SPIRE `v1.11.2` (`spiffe://proxmox.lab`) + `systemd` | Auto-rotating 1-hour X.509 SVIDs and enforced mTLS with zero static secrets |
+| **Runtime Defense** | Ansible hardening + drift remediation + forensic snapshots | Automatically neutralizes unauthorized firewall changes and preserves forensic state |
 
 ---
 
@@ -74,41 +25,253 @@ Rather than relying on static compliance tables, `scripts/checkov_to_oscal.py` p
 .
 ├── .github/
 │   └── workflows/
-│       └── devsecops.yml          # CI/CD, Checkov, OSCAL, Tailscale, OpenTofu & Ansible pipeline
+│       ├── devsecops.yml          # Main CI/CD: Lint, Checkov, OSCAL, SLSA Verify, Deploy
+│       └── slsa-attest.yml        # Isolated reusable workflow for SLSA L3 signing
+├── terraform/
+│   └── main.tf                    # OpenTofu config (Neon PG backend + LXC 502)
 ├── ansible/
-│   └── harden_tenant.yml          # Post-deployment Proxmox API hardening playbook
+│   └── harden_tenant.yml          # Baseline tenant firewall rules & hardening
 ├── policies/
-│   ├── proxmox_unprivileged.yaml  # Custom Checkov policy (CKV_PROXMOX_1)
-│   └── proxmox_firewall.yaml      # Custom Checkov policy (CKV_PROXMOX_2)
+│   ├── proxmox_unprivileged.py    # CKV_PROXMOX_1 (NIST AC-6: enforce unprivileged LXC)
+│   └── proxmox_firewall.py        # CKV_PROXMOX_2 (NIST SC-7: enforce firewall enabled)
 ├── scripts/
-│   └── checkov_to_oscal.py        # Converts Checkov JSON results to NIST OSCAL 1.1.2
-└── terraform/
-    ├── main.tf                    # Proxmox SDN, Pool, and LXC definitions + pg backend
-    └── variables.tf               # Input variables for endpoint, node, token, and template
+│   └── checkov_to_oscal.py        # Converts Checkov JSON to NIST OSCAL 1.1.2 JSON
+└── README.md
 ```
 
 ---
 
-## Required GitHub Secrets
+## Prerequisites
 
-Configure these under **Settings → Secrets and variables → Actions**:
-
-| Secret | Purpose |
-| :--- | :--- |
-| `PVE_HOST` | Tailscale IP or hostname of the Proxmox VE node |
-| `PVE_NODE` | Proxmox node name (e.g., `pve`) |
-| `PVE_TOKEN_NAME` | Proxmox API token ID under `root@pam` |
-| `PVE_TOKEN_SECRET` | Proxmox API token secret |
-| `TS_AUTHKEY` | Ephemeral/reusable Tailscale auth key for CI runners |
-| `TF_STATE_PG_CONN_STR` | Neon PostgreSQL connection URI for OpenTofu remote state |
+1. **Proxmox VE Host** (tested on Proxmox VE `9.2.10`) with an Alpine Linux LXC template downloaded.
+2. **Tailscale Account** with an ephemeral/reusable Auth Key (`TS_AUTHKEY`) and Tailscale installed on the Proxmox host.
+3. **Neon PostgreSQL Database** (free tier) for OpenTofu remote state storage.
+4. **Public GitHub Repository** (required for GitHub Artifact Attestations on Free/Pro plans).
 
 ---
 
-## Roadmap
+## Full Replication Guide
 
-- [x] **Phase 1:** Automated GitHub Actions CI/CD, Tailscale zero-exposure tunnel, Neon remote state, Ansible hardening, and Checkov PR gates
-- [x] **Continuous Compliance-as-Code:** Automated NIST OSCAL 1.1.2 JSON assessment reports mapped to NIST SP 800-53 (`AC-6`, `SC-7`)
-- [ ] **Zero-Standing Privileges & Internal PKI:** Replace static Proxmox tokens and `insecure = true` with OpenBao OIDC JIT credentials and `step-ca` internal TLS
-- [ ] **Cryptographic Supply Chain Security:** Packer golden LXC templates with Syft SBOMs, Grype CVE gating, and Sigstore Cosign verification
-- [ ] **Weaponization-Proof SOAR:** Tiered autonomous vs. Human-in-the-Loop approvals and cluster-wide circuit breakers
-- [ ] **Automated Chaos Engineering:** Scheduled fault injection on `LXC 502` and `vnetA` to verify self-healing RTO
+### Phase 1: Proxmox VE Host Setup (Tailscale, SDN, RBAC & API Token)
+
+1. **Install Tailscale on Proxmox Host** (run in Proxmox `>_ Shell`):
+   ```bash
+   curl -fsSL [https://tailscale.com/install.sh](https://tailscale.com/install.sh) | sh
+   tailscale up
+   tailscale ip -4   # Save this IP as PVE_HOST
+   ```
+2. **Create Isolated Tenant SDN (`vnetA`)**:
+   * In Proxmox Web UI: **Datacenter → SDN → Zones → Add → Simple** (ID: `tenantZ`).
+   * **SDN → VNets → Create**: Name `vnetA`, Zone `tenantZ`.
+   * **SDN → VNets → `vnetA` → Subnets → Create**: Subnet `10.10.1.0/24`, Gateway `10.10.1.1`, enable **SNAT**.
+   * Click **SDN → Apply**.
+3. **Create Scoped Tenant RBAC**:
+   * **Datacenter → Permissions → Pools → Create**: ID `tenant-a`.
+   * **Datacenter → Permissions → Users → Add**: Username `tenant-a`, Realm `pve`.
+   * **Datacenter → Permissions → Add → User Permission**: Path `/pool/tenant-a`, User `tenant-a@pve`, Role `PVEVMUser`.
+4. **Create Proxmox API Token**:
+   * **Datacenter → Permissions → API Tokens → Add**: User `root@pam`, Token ID `devsecops`, uncheck **Privilege Separation**.
+   * Save the Token ID (`PVE_TOKEN_NAME`) and Secret (`PVE_TOKEN_SECRET`).
+
+---
+
+### Phase 2: Configure GitHub Secrets & Trigger CI/CD
+
+Add the following **Repository Secrets** under **Settings → Secrets and variables → Actions**:
+
+| Secret Name | Value |
+| :--- | :--- |
+| `PVE_HOST` | Proxmox host Tailscale IPv4 address |
+| `PVE_NODE` | Proxmox node name (e.g., `proxmox` or `pve`) |
+| `PVE_TOKEN_NAME` | API Token ID (e.g., `devsecops`) |
+| `PVE_TOKEN_SECRET` | API Token Secret UUID |
+| `TS_AUTHKEY` | Tailscale Auth Key for GitHub Actions runners |
+| `TF_STATE_PG_CONN_STR` | Neon PostgreSQL connection string (`postgres://...`) |
+
+Push to `main` (or trigger **Actions → Proxmox DevSecOps Pipeline → Run workflow**):
+1. **`security-gates`** runs Gitleaks, `tofu fmt/validate`, `ansible-lint`, custom Checkov policies (`CKV_PROXMOX_1`, `CKV_PROXMOX_2`), generates `oscal-assessment-results.json`, and packages `proxmox-iac-bundle.tar.gz`.
+2. **`slsa-provenance`** invokes `.github/workflows/slsa-attest.yml` to mint a signed **SLSA Build Level 3** provenance attestation via `actions/attest-build-provenance@v2`.
+3. **`deploy-and-harden`** downloads `proxmox-iac-bundle.tar.gz`, verifies its cryptographic signature via `gh attestation verify`, joins Tailscale, applies OpenTofu (`LXC 502`), and runs `ansible/harden_tenant.yml`.
+
+*(Optional: Test the Policy-as-Code gate by opening a PR that sets `unprivileged = false` in `terraform/main.tf`—`CKV_PROXMOX_1` will block deployment while still uploading the NIST OSCAL 1.1.2 artifact.)*
+
+---
+
+### Phase 3: Deploy SPIFFE / SPIRE Workload Identity (`v1.11.2`)
+
+Run all commands below in your **Proxmox VE Host Shell**.
+
+#### 1. Install & Configure `spire-server`
+```bash
+SPIRE_VER="1.11.2"
+curl -sSL "[https://github.com/spiffe/spire/releases/download/v$](https://github.com/spiffe/spire/releases/download/v$){SPIRE_VER}/spire-${SPIRE_VER}-linux-amd64-musl.tar.gz" -o /tmp/spire.tar.gz
+tar -xzf /tmp/spire.tar.gz -C /opt/
+ln -sfn "/opt/spire-${SPIRE_VER}" /opt/spire
+
+cat << 'EOF' > /opt/spire/conf/server/lab-server.conf
+server {
+    bind_address = "0.0.0.0"
+    bind_port = "8081"
+    trust_domain = "proxmox.lab"
+    data_dir = "/opt/spire/data/server"
+    log_level = "INFO"
+}
+
+plugins {
+    DataStore "sql" {
+        plugin_data {
+            database_type = "sqlite3"
+            connection_string = "/opt/spire/data/server/datastore.sqlite3"
+        }
+    }
+    NodeAttestor "join_token" {
+        plugin_data {}
+    }
+    KeyManager "disk" {
+        plugin_data {
+            keys_path = "/opt/spire/data/server/keys.json"
+        }
+    }
+}
+EOF
+
+mkdir -p /opt/spire/data/server
+```
+
+#### 2. Push `spire-agent` into `LXC 502` & Bootstrap Node Attestation
+```bash
+# Start spire-server temporarily to generate join token and trust bundle
+cat << 'EOF' > /etc/systemd/system/spire-server.service
+[Unit]
+Description=SPIRE Server (proxmox.lab)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/spire/bin/spire-server run -config /opt/spire/conf/server/lab-server.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now spire-server.service
+sleep 2
+/opt/spire/bin/spire-server healthcheck
+
+# Export trust bundle and mint one-time join token
+/opt/spire/bin/spire-server bundle show -format pem > /tmp/spire-bundle.pem
+TOKEN=$(/opt/spire/bin/spire-server token generate -spiffeID spiffe://proxmox.lab/node/lxc-502 | awk '{print $2}')
+
+# Push binary and config into LXC 502
+pct exec 502 -- mkdir -p /opt/spire/bin /opt/spire/conf /opt/spire/data /tmp/spire-agent/public
+pct push 502 /opt/spire/bin/spire-agent /opt/spire/bin/spire-agent
+pct push 502 /tmp/spire-bundle.pem /opt/spire/conf/bundle.pem
+pct exec 502 -- chmod +x /opt/spire/bin/spire-agent
+
+pct exec 502 -- sh -c 'cat << EOF > /opt/spire/conf/agent.conf
+agent {
+    data_dir = "/opt/spire/data"
+    log_level = "INFO"
+    server_address = "10.10.1.1"
+    server_port = "8081"
+    socket_path = "/tmp/spire-agent/public/api.sock"
+    trust_bundle_path = "/opt/spire/conf/bundle.pem"
+    trust_domain = "proxmox.lab"
+}
+
+plugins {
+    NodeAttestor "join_token" { plugin_data {} }
+    KeyManager "disk" { plugin_data { directory = "/opt/spire/data" } }
+    WorkloadAttestor "unix" { plugin_data {} }
+}
+EOF'
+
+# Run one-time bootstrap attestation (saves node SVID to /opt/spire/data)
+pct exec 502 -- timeout 5 /opt/spire/bin/spire-agent run -config /opt/spire/conf/agent.conf -joinToken "$TOKEN" || true
+```
+
+#### 3. Enable Persistent `systemd` Service for `spire-agent` & Register Workload
+```bash
+cat << 'EOF' > /etc/systemd/system/spire-agent-502.service
+[Unit]
+Description=SPIRE Agent for LXC 502
+After=spire-server.service pve-container@502.service
+Requires=spire-server.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/pct exec 502 -- /opt/spire/bin/spire-agent run -config /opt/spire/conf/agent.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now spire-agent-502.service
+sleep 3
+
+# Register workload identity for LXC 502
+/opt/spire/bin/spire-server entry create \
+  -parentID spiffe://proxmox.lab/node/lxc-502 \
+  -spiffeID spiffe://proxmox.lab/tenant-a/app \
+  -selector unix:uid:0
+```
+
+---
+
+### Phase 4: End-to-End Verification
+
+#### 1. Verify SLSA L3 Attestation Locally
+```bash
+gh attestation verify proxmox-iac-bundle.tar.gz \
+  --owner <your-github-username> \
+  --signer-workflow <your-github-username>/<your-repo>/.github/workflows/slsa-attest.yml
+```
+
+#### 2. Verify Live X.509 SVID Issuance
+```bash
+pct exec 502 -- /opt/spire/bin/spire-agent api fetch x509 -socketPath /tmp/spire-agent/public/api.sock
+```
+Expected output: `SPIFFE ID: spiffe://proxmox.lab/tenant-a/app` with a 1-hour auto-rotating TTL.
+
+#### 3. Verify Fail-Closed Mutual TLS (mTLS) Enforcement
+```bash
+pct exec 502 -- mkdir -p /tmp/svid
+pct exec 502 -- /opt/spire/bin/spire-agent api fetch x509 -socketPath /tmp/spire-agent/public/api.sock -write /tmp/svid
+
+mkdir -p /tmp/svid-502
+pct pull 502 /tmp/svid/svid.0.pem /tmp/svid-502/svid.0.pem
+pct pull 502 /tmp/svid/svid.0.key /tmp/svid-502/svid.0.key
+pct pull 502 /tmp/svid/bundle.0.pem /tmp/svid-502/bundle.0.pem
+
+openssl s_server -accept 127.0.0.1:8443 \
+  -cert /tmp/svid-502/svid.0.pem -key /tmp/svid-502/svid.0.key \
+  -CAfile /tmp/svid-502/bundle.0.pem -Verify 1 -quiet >/dev/null 2>&1 &
+SRV_PID=$!
+sleep 1
+
+# Valid SVID -> Expect: Verify return code: 0 (ok)
+echo "Q" | openssl s_client -connect 127.0.0.1:8443 \
+  -cert /tmp/svid-502/svid.0.pem -key /tmp/svid-502/svid.0.key \
+  -CAfile /tmp/svid-502/bundle.0.pem 2>/dev/null | grep -E "Verify return code|subject=|issuer="
+
+# Missing SVID -> Expect: tlsv13 alert certificate required (SSL alert 116)
+echo "Q" | openssl s_client -connect 127.0.0.1:8443 \
+  -CAfile /tmp/svid-502/bundle.0.pem 2>&1 | grep -iE "alert|handshake" | head -n 3
+
+kill $SRV_PID 2>/dev/null || true
+```
+
+---
+
+## Troubleshooting Notes
+
+* **Checkov `pyOpenSSL` conflict on Ubuntu GitHub Runners:** Always install Checkov inside an isolated virtual environment (`/tmp/checkov-venv`) rather than globally via `pip`.
+* **Auto-Scaling vs. OpenTofu Drift:** `terraform/main.tf` includes `lifecycle { ignore_changes = [cpu, memory] }` so reactive compute scaling does not get overwritten on subsequent CI/CD runs.
+* **SPIRE Agent Persistence in Minimal Alpine LXC:** Running `spire-agent` via a host-managed `systemd` unit (`ExecStart=/usr/sbin/pct exec 502 -- ...`) avoids background process termination when `pct exec` exits and guarantees automatic restart on reboot.
