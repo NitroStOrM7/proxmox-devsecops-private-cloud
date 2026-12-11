@@ -1,74 +1,114 @@
-# Private Cloud DevSecOps Lab on Proxmox VE
+# Proxmox DevSecOps Private Cloud
 
-An end-to-end automated private cloud orchestration, multi-tenant isolation, declarative IaC, incident response, and auto-scaling pipeline built on **Proxmox VE 9.2.10** and remotely orchestrated from **Google Colab** over a **Tailscale** userspace SOCKS5 proxy.
+A fully automated, declarative DevSecOps pipeline for provisioning, hardening, and auditing isolated multi-tenant workloads on **Proxmox VE**. Built with **OpenTofu**, **Ansible**, **GitHub Actions**, **Tailscale**, **Neon PostgreSQL**, and **Checkov**, featuring automated **NIST OSCAL 1.1.2** compliance reporting on every pipeline run.
 
 ---
 
 ## Architecture Overview
 
 ```text
-Google Colab Controller (Python + OpenTofu + Ansible)
-        │
-        │  Tailscale Userspace Tunnel (socks5h://localhost:1055)
-        ▼
-Proxmox VE 9.2.10 Node (12 vCPU / 15.55 GB RAM / local-lvm)
-  ├── SDN Simple Zone: tenantz
-  │     ├── vnetA (10.10.1.0/24, isolate-ports=1, SNAT)
-  │     │     ├── LXC 500 (tenant-a-app)   [Pool: tenant-a | Python API]
-  │     │     └── LXC 502 (tenant-iac-01)  [Pool: tenant-a | OpenTofu + Ansible]
-  │     └── vnetB (10.10.2.0/24, isolate-ports=1, SNAT)
-  │           └── LXC 501 (tenant-b-app)   [Pool: tenant-b | Python API]
-  ├── Cross-Tenant Firewall: Bidirectional DROP between 10.10.1.0/24 <-> 10.10.2.0/24
-  └── Scoped RBAC: tenant-a@pve -> /pool/tenant-a | tenant-b@pve -> /pool/tenant-b (PVEVMUser)
+GitHub PR / Push (main)
+       │
+       ▼
+┌──────────────────────────────────────────────────────────┐
+│ Job 1: Static Security & Lint Gates (Runs on PR & Push)  │
+│  1. Secret Scanning       → Gitleaks                     │
+│  2. IaC Hygiene           → tofu fmt -check / validate   │
+│  3. Playbook Linting      → ansible-lint                 │
+│  4. Policy-as-Code        → Checkov (CKV_PROXMOX_1, _2)  │
+│  5. Continuous Compliance → NIST OSCAL 1.1.2 Artifact    │
+└──────────────────────────┬───────────────────────────────┘
+                           │ (Blocked if any gate fails)
+                           ▼ (main branch only)
+┌──────────────────────────────────────────────────────────┐
+│ Job 2: Deploy & Harden via Tailscale                     │
+│  1. Ephemeral VPN Tunnel  → Tailscale GitHub Action      │
+│  2. Stateful IaC Apply    → OpenTofu + Neon Postgres     │
+│  3. Post-Deploy Hardening → Ansible (Proxmox API)        │
+└──────────────────────────┬───────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────┐
+│ Proxmox VE Private Cloud                                 │
+│  • SDN Simple Zone (tenantz) → VNet (vnetA, L2 isolated) │
+│  • Subnet 10.10.1.0/24 (SNAT) + Resource Pool (tenant-a) │
+│  • Unprivileged Alpine LXC 502 (Firewall Enforced)       │
+└──────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## Pipeline Modules
+## Key Capabilities
 
-| Module / Track | Notebook Cells | Core Capabilities | Tooling |
-| :--- | :--- | :--- | :--- |
-| **Remote Control Plane** | Cells 1–2 | Userspace Tailscale SOCKS5 tunnel and authenticated Proxmox API session | Tailscale, `proxmoxer` |
-| **Module 1: NIST Cloud Lifecycle** | Cells 3, 5 | Resource pooling inspection, on-demand LXC provisioning (`500`), elastic full cloning (`501`), and teardown | Python, Proxmox API |
-| **Module 2: Security & Posture Audit** | Cell 4 | Detects `0.0.0.0/0` firewall exposure, checks API token `privsep`, validates unprivileged isolation, and auto-remediates | Python, `tabulate` |
-| **Track 1: Multi-Tenant SDN & RBAC** | Cells 6–7 | Deploys `tenantz` Simple Zone, isolated VNets (`vnetA`/`vnetB`) with SNAT, cross-tenant `DROP` rules, and pool-scoped `PVEVMUser` accounts | Proxmox SDN, Firewall, RBAC |
-| **Track 2: Declarative IaC & Hardening** | Cells 8–9 | Declaratively provisions `LXC 502` under state tracking, then enforces default-deny inbound firewall, cross-tenant blocks, and a `hardened-baseline` snapshot | OpenTofu (`bpg/proxmox`), Ansible |
-| **Track 3: Forensic IR & Alerting** | Cell 10 | Detects simulated SSH drift (`DEMO-DRIFT-SSH`), captures a pre-remediation forensic snapshot, disables the rule, and formats/dispatches a Discord/Slack webhook alert | Python, Proxmox Snapshots, Webhooks |
-| **Track 4: Reactive Auto-Scaling** | Cell 11 | Polls live CPU/RAM metrics via `status/current` and live-scales `LXC 502` from `1 vCPU / 512 MB` to `2 vCPU / 1024 MB` without reboot | Python, Proxmox API |
-| **Master Teardown** | Cell 12 | Reverse-dependency reset: `tofu destroy`, container purge, RBAC user deletion, pool cleanup, and SDN teardown | OpenTofu, Python |
+### 1. Shift-Left Security & Policy-as-Code Gates
+Every Pull Request and push to `main` is gated by automated static analysis before any credentials are used or infrastructure is touched:
+* **Secret Scanning (`Gitleaks`):** Blocks commits containing hardcoded API tokens, keys, or credentials.
+* **IaC & Playbook Validation:** Enforces formatting and syntax checks via `tofu fmt -check`, `tofu validate`, and `ansible-lint`.
+* **Custom Checkov Policies (`policies/`):** Enforces Proxmox-specific security baselines on `proxmox_virtual_environment_container` resources:
+  * `CKV_PROXMOX_1`: Requires `unprivileged = true` to enforce user-namespace isolation.
+  * `CKV_PROXMOX_2`: Requires `firewall = true` on all container network interfaces.
+* **Live Proof:** See the open demo Pull Request in this repository showing `CKV_PROXMOX_1` automatically blocking an insecure `unprivileged = false` change while skipping deployment.
+
+### 2. Continuous Compliance-as-Code (NIST OSCAL 1.1.2)
+Rather than relying on static compliance tables, `scripts/checkov_to_oscal.py` parses Checkov's JSON output on every run—pass or fail—and generates a machine-readable **NIST OSCAL 1.1.2 `assessment-results`** report uploaded as a GitHub Actions artifact (`oscal-assessment-results`).
+
+| Checkov Rule | Security Requirement | NIST SP 800-53 Control |
+| :--- | :--- | :--- |
+| `CKV_PROXMOX_1` | Unprivileged LXC container isolation | **AC-6** (Least Privilege) |
+| `CKV_PROXMOX_2` | LXC network interface firewall enabled | **SC-7** (Boundary Protection) |
+
+### 3. Stateful Declarative Infrastructure & Remote Locking
+* **OpenTofu + `bpg/proxmox`:** Declaratively manages the Proxmox SDN stack (`tenantz` zone, `vnetA` with `isolate_ports = true`, `10.10.1.0/24` SNAT subnet), the `tenant-a` resource pool, and `LXC 502` (`tenant-iac-01`).
+* **Neon PostgreSQL Backend (`pg`):** Stores OpenTofu state remotely with automatic state locking, enabling idempotent, repeatable runs from ephemeral GitHub Actions runners.
+* **Drift-Aware Lifecycle:** Uses `lifecycle { ignore_changes = [cpu, memory] }` on `LXC 502` so reactive auto-scaling does not conflict with declarative IaC plans.
+
+### 4. Zero-Exposure CI/CD Networking & Hardening
+* **Tailscale Mesh Tunnel:** GitHub Actions runners join the private Tailnet ephemerally to reach the Proxmox API without exposing port `8006` to the public internet.
+* **Ansible Post-Provisioning:** Executes `ansible/harden_tenant.yml` directly against the Proxmox API to apply tenant-level firewall rules and baseline hardening.
 
 ---
 
-## Verified Execution Highlights
+## Repository Structure
 
-* **OpenTofu Provisioning:** `proxmox_virtual_environment_container.tenant_iac_01` (`LXC 502`) created in **5s** (`1 added, 0 changed, 0 destroyed`).
-* **Ansible Hardening:** `harden_tenant.yml` completed with `ok=4, changed=4, failed=0` (default-deny `policy_in=DROP`, cross-tenant `DROP` rules, and `hardened-baseline` snapshot).
-* **Forensic Incident Response:** Detected `DEMO-DRIFT-SSH`, captured `forensic-20261211-024647` prior to remediation, disabled rule `pos 0`, and generated a structured alert payload.
-* **Live Vertical Scaling & IaC Drift:** Auto-scaled `LXC 502` live to `2 vCPU / 1024 MB RAM`; `tofu destroy` automatically refreshed state and reflected the scaled allocation (`cores = 2`, `dedicated = 1024`) prior to destroying the container in **6s**.
+```text
+.
+├── .github/
+│   └── workflows/
+│       └── devsecops.yml          # CI/CD, Checkov, OSCAL, Tailscale, OpenTofu & Ansible pipeline
+├── ansible/
+│   └── harden_tenant.yml          # Post-deployment Proxmox API hardening playbook
+├── policies/
+│   ├── proxmox_unprivileged.yaml  # Custom Checkov policy (CKV_PROXMOX_1)
+│   └── proxmox_firewall.yaml      # Custom Checkov policy (CKV_PROXMOX_2)
+├── scripts/
+│   └── checkov_to_oscal.py        # Converts Checkov JSON results to NIST OSCAL 1.1.2
+└── terraform/
+    ├── main.tf                    # Proxmox SDN, Pool, and LXC definitions + pg backend
+    └── variables.tf               # Input variables for endpoint, node, token, and template
+```
 
 ---
 
-## Prerequisites & Secrets Setup
+## Required GitHub Secrets
 
-Store the following keys in **Google Colab Secrets** (never hardcode credentials in notebooks or `.tf` files):
+Configure these under **Settings → Secrets and variables → Actions**:
 
-| Secret Name | Purpose |
+| Secret | Purpose |
 | :--- | :--- |
-| `TS_AUTHKEY` | Reusable/ephemeral Tailscale Auth Key to join Colab to your Tailnet |
-| `PVE_HOST` | Tailscale IP of the Proxmox VE host (e.g., `100.x.y.z`) |
-| `PVE_NODE` | Proxmox node name (e.g., `proxmox`) |
-| `PVE_TOKEN_NAME` | Proxmox API token ID (e.g., `colab-controller`) |
+| `PVE_HOST` | Tailscale IP or hostname of the Proxmox VE node |
+| `PVE_NODE` | Proxmox node name (e.g., `pve`) |
+| `PVE_TOKEN_NAME` | Proxmox API token ID under `root@pam` |
 | `PVE_TOKEN_SECRET` | Proxmox API token secret |
-| `WEBHOOK_URL` | *(Optional)* Discord or Slack webhook URL for Track 3 compliance alerts |
+| `TS_AUTHKEY` | Ephemeral/reusable Tailscale auth key for CI runners |
+| `TF_STATE_PG_CONN_STR` | Neon PostgreSQL connection URI for OpenTofu remote state |
 
 ---
 
-## Quick Start
+## Roadmap
 
-1. Upload `PrivateCloudAdvanced.ipynb` to Google Colab and populate the secrets above.
-2. Confirm the Alpine template (`alpine-3.24-default_20261105_amd64.tar.xz`) exists in `local` storage and `local-lvm` is available on your Proxmox node.
-3. Run **Cells 1–2** to establish the Tailscale SOCKS5 proxy and verify the Proxmox API connection.
-4. Execute **Cells 3–5** for the baseline NIST lifecycle and security scanner, then **Cells 6–11** for the full multi-tenant DevSecOps pipeline.
-5. Run **Cell 12 (Master Teardown)** to cleanly reset the Proxmox host back to its original state.
-
-For detailed module breakdowns and troubleshooting notes (including proxy quirks and Proxmox Realm login), see the **GitHub Wiki**.colab.userdata`), and the Colab orchestration node joins the Tailnet as an ephemeral device that automatically expires upon disconnect.
+- [x] **Phase 1:** Automated GitHub Actions CI/CD, Tailscale zero-exposure tunnel, Neon remote state, Ansible hardening, and Checkov PR gates
+- [x] **Continuous Compliance-as-Code:** Automated NIST OSCAL 1.1.2 JSON assessment reports mapped to NIST SP 800-53 (`AC-6`, `SC-7`)
+- [ ] **Zero-Standing Privileges & Internal PKI:** Replace static Proxmox tokens and `insecure = true` with OpenBao OIDC JIT credentials and `step-ca` internal TLS
+- [ ] **Cryptographic Supply Chain Security:** Packer golden LXC templates with Syft SBOMs, Grype CVE gating, and Sigstore Cosign verification
+- [ ] **Weaponization-Proof SOAR:** Tiered autonomous vs. Human-in-the-Loop approvals and cluster-wide circuit breakers
+- [ ] **Automated Chaos Engineering:** Scheduled fault injection on `LXC 502` and `vnetA` to verify self-healing RTO
