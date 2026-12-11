@@ -1,18 +1,21 @@
 # Proxmox VE Zero-Trust DevSecOps Private Cloud
 
-A multi-tenant, self-defending private cloud built on **Proxmox VE** featuring **Zero-Trust workload identity (SPIFFE/SPIRE)**, **short-lived secrets & internal PKI (OpenBao + GitHub OIDC)**, **eBPF kernel-level runtime enforcement (Cilium Tetragon)**, a **live Deep-Learning Autoencoder XAI-IDS**, a **weaponization-proof SOAR responder**, and **continuous NIST 800-53 Rev. 5 OSCAL 1.1.2 compliance**.
+A multi-tenant, self-defending private cloud built on **Proxmox VE** combining Infrastructure as Code (**OpenTofu + Neon PostgreSQL**), automated hardening (**Ansible**), supply-chain security (**GitHub Actions + Checkov + SLSA Level 3 + Tailscale OAuth**), Zero-Trust identity (**SPIFFE/SPIRE mTLS** + **OpenBao OIDC/PKI**), kernel-level eBPF enforcement (**Cilium Tetragon**), a **live Deep-Learning Autoencoder XAI-IDS**, a **weaponization-proof SOAR responder**, and **continuous NIST 800-53 Rev. 5 OSCAL 1.1.2 compliance**.
 
 ---
 
-## Architecture Overview
+## Full Architecture Overview
 
 | Layer | Technology | Function | NIST 800-53 Control |
 | :--- | :--- | :--- | :--- |
-| **Compute & Isolation** | Proxmox VE, Unprivileged LXC (`502`), SDN (`vnetA`) | Multi-tenant isolation (`10.10.1.0/24`) with default-deny firewalling | `AC-6`, `SC-7` |
-| **Workload Identity** | SPIFFE / SPIRE (`proxmox.lab`) | Short-lived cryptographic mTLS SVIDs (`spiffe://proxmox.lab/tenant-a/app`) | `IA-3` |
-| **Secrets & PKI** | OpenBao `v2.7.3` (Raft + GitHub OIDC) | Zero static CI/CD secrets; internal `proxmox.lab` Root CA (1h–24h certs) | `IA-5`, `SC-12` |
+| **IaC & Remote State** | OpenTofu (`main.tf`) + Neon PostgreSQL | Declarative provisioning of unprivileged LXC `502` with remote state locking | `CM-2`, `CM-3` |
+| **CI/CD & Supply Chain** | GitHub Actions, Checkov, SLSA L3, Tailscale OAuth | Fail-closed IaC security gating, signed build provenance, zero-expiring OAuth tunnel | `SA-11`, `SR-3` |
+| **Network & Compute** | Proxmox VE, SDN (`vnetA`), Unprivileged LXC `502` | Multi-tenant subnet isolation (`10.10.1.0/24`) with default-deny firewalling | `AC-6`, `SC-7` |
+| **Hardening & Baseline** | Ansible (`harden_tenant.yml`) + `pct snapshot` | Automated OS hardening and immutable `hardened-baseline` snapshot | `CM-6` |
+| **Workload Identity** | SPIFFE / SPIRE `v1.11.2` (`proxmox.lab`) | Cryptographic mTLS workload SVIDs (`spiffe://proxmox.lab/tenant-a/app`) | `IA-3`, `SC-8` |
+| **Secrets & Internal PKI** | OpenBao `v2.7.3` (Raft + GitHub OIDC) | Zero static CI/CD secrets; internal `proxmox.lab` Root CA (1h–24h certs) | `IA-5`, `SC-12` |
 | **Kernel Enforcement** | Cilium Tetragon `v1.8.0` (eBPF) | Real-time `fd_install` kprobe hooking with kernel-level `SIGKILL` | `AC-3`, `SI-7` |
-| **Explainable ML-IDS** | `OnlineAutoencoder-6-3-6` (`dl_xai_ids.py`) | Live `vnetA` traffic anomaly detection, online concept-drift retraining, and MSE XAI attribution | `SI-4` |
+| **Explainable ML-IDS** | `OnlineAutoencoder-6-3-6` (`dl_xai_ids.py`) | Live `vnetA` traffic anomaly detection, online concept-drift retraining, and MSE XAI | `SI-4` |
 | **Automated Response** | SOAR Responder (`soar_responder.py`) | Automated Proxmox forensic snapshots with a 3-layer anti-weaponization circuit breaker | `IR-4` |
 | **Continuous Compliance** | Live OSCAL 1.1.2 SSP (`generate_live_oscal_ssp.py`) | Queries live host services to emit machine-readable NIST 800-53 SSP JSON | `CA-7`, `PL-2` |
 
@@ -22,128 +25,115 @@ A multi-tenant, self-defending private cloud built on **Proxmox VE** featuring *
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       └── devsecops.yml              # Checkov gate, Tailscale OAuth, OpenTofu, Ansible, SLSA L3
+├── terraform/
+│   └── main.tf                        # OpenTofu Proxmox LXC 502 + Neon PostgreSQL backend
+├── ansible/
+│   └── harden_tenant.yml              # Automated tenant hardening & baseline verification
 ├── scripts/
-│   ├── dl_xai_ids.py                 # Live 6->3->6 Deep-Learning Autoencoder XAI-IDS
-│   ├── soar_responder.py             # Weaponization-proof SOAR & forensic snapshot daemon
-│   └── generate_live_oscal_ssp.py    # Live NIST 800-53 Rev. 5 OSCAL 1.1.2 SSP generator
-├── policies/
-│   ├── tetragon/
-│   │   └── enforce-secret-block.yaml # eBPF kprobe TracingPolicy (SIGKILL enforcement)
-│   └── openbao/
-│       └── openbao.hcl               # OpenBao Raft storage & listener configuration
-└── .github/workflows/                # CI/CD IaC scanning, Tailscale OAuth, and SLSA L3
+│   ├── dl_xai_ids.py                  # Live 6->3->6 Deep-Learning Autoencoder XAI-IDS
+│   ├── soar_responder.py              # Weaponization-proof SOAR & forensic snapshot daemon
+│   └── generate_live_oscal_ssp.py     # Live NIST 800-53 Rev. 5 OSCAL 1.1.2 SSP generator
+└── policies/
+    ├── tetragon/
+    │   └── enforce-secret-block.yaml  # eBPF kprobe TracingPolicy (SIGKILL enforcement)
+    └── openbao/
+        └── openbao.hcl                # OpenBao Raft storage & listener configuration
 ```
 
 ---
 
 ## Prerequisites
 
-* **Proxmox VE** host with Linux kernel BTF enabled (`/sys/kernel/btf/vmlinux`)
-* **Unprivileged LXC Container (`502`)** attached to Proxmox SDN bridge `vnetA` with `firewall=1`
-* **SPIRE Server & Agent** active for trust domain `proxmox.lab`
-* **Python 3** and `tcpdump` installed on the Proxmox host
-* **Tailscale OAuth Client** (non-expiring) configured in GitHub Repository Secrets (`TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET`) for CI/CD connectivity
+1. **Proxmox VE Host** (Linux kernel with BTF enabled at `/sys/kernel/btf/vmlinux`, Python 3, `tcpdump`, `curl`, `tar`, `git`).
+2. **Proxmox API Token** (`PVE_TOKEN_ID` and `PVE_TOKEN_SECRET` with *Expire* left blank for permanent access).
+3. **Neon PostgreSQL Database** (free tier) for OpenTofu remote state (`PG_CONN_STR`).
+4. **Tailscale Account** with Tailscale installed on the Proxmox host and a non-expiring **OAuth Client** (`Devices Core: Write`, tag `tag:ci`).
+5. **GitHub Repository Secrets:**
+   * `PVE_API_URL`, `PVE_TOKEN_ID`, `PVE_TOKEN_SECRET`
+   * `PG_CONN_STR`
+   * `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET`
 
 ---
 
-## Replication Guide
+## Full End-to-End Replication Guide
 
-Run all host setup commands as `root` on the **Proxmox VE host** after cloning this repository.
+### Phase 1: Proxmox VE SDN (`vnetA`) & Firewall Setup
 
-### Phase 1: Deploy the Live Deep-Learning Autoencoder XAI-IDS
+Configure an isolated multi-tenant Software-Defined Network (SDN) zone on the Proxmox host:
 
-The `6 → 3 → 6` online Autoencoder monitors `vnetA` in 5-second windows, trains on baseline traffic (250 epochs), adapts to benign concept drift (`lr = 0.01`), freezes weights during anomalies, and logs per-feature squared reconstruction-error XAI to `/var/log/xai-ids-alerts.jsonl`.
+1. In the Proxmox Web UI, navigate to **Datacenter → SDN → Zones → Add → Simple** and create zone `tenantZ`.
+2. Navigate to **Datacenter → SDN → VNets → Create**:
+   * **Name:** `vnetA`
+   * **Zone:** `tenantZ`
+3. Select `vnetA` → **Subnets → Create**:
+   * **Subnet:** `10.10.1.0/24`
+   * **Gateway:** `10.10.1.1`
+   * **SNAT:** Enabled
+4. Navigate to **Datacenter → SDN** and click **Apply**.
+5. Enable the **Datacenter Firewall** (**Datacenter → Firewall → Options → Firewall: Yes**).
 
-```bash
-mkdir -p /opt/xai-ids
-cp scripts/dl_xai_ids.py /opt/xai-ids/dl_xai_ids.py
-chmod +x /opt/xai-ids/dl_xai_ids.py
+---
 
-cat << 'EOF' > /etc/systemd/system/xai-ids-vneta.service
-[Unit]
-Description=Live Deep-Learning Autoencoder XAI-IDS (vnetA)
-After=network-online.target
-Wants=network-online.target
+### Phase 2: Infrastructure as Code (OpenTofu + Neon) & CI/CD Pipeline
 
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 -u /opt/xai-ids/dl_xai_ids.py
-Restart=on-failure
-RestartSec=5
+1. **Provisioning (`terraform/main.tf`):** Defines unprivileged LXC `502` (Alpine/Debian template) attached to `bridge = "vnetA"`, `firewall = true`, `unprivileged = true`, storing state in Neon PostgreSQL (`backend "pg"`).
+2. **Tailscale OAuth in `.github/workflows/devsecops.yml`:** Uses non-expiring OAuth credentials so the pipeline requires zero token rotation:
 
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable --now xai-ids-vneta.service
-systemctl is-active xai-ids-vneta.service
+```yaml
+- name: Connect to Tailscale
+  uses: tailscale/github-action@v3
+  with:
+    oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+    oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+    tags: tag:ci
 ```
 
----
-
-### Phase 2: Deploy the Weaponization-Proof SOAR Responder
-
-The SOAR daemon tails `/var/log/xai-ids-alerts.jsonl` and triggers automated Proxmox LXC forensic snapshots (`pct snapshot 502 soar-<timestamp>`). To prevent attackers from weaponizing automation into a storage or availability DoS, it enforces a **3-layer circuit breaker**:
-1. **Cooldown Gate:** 60-second suppression between actions.
-2. **Hourly Trip Limit:** Trips to `OPEN` (alert-only) after 3 automated actions/hour.
-3. **Snapshot Storage Cap:** Caps automated snapshots at 3 (`MAX_SOAR_SNAPSHOTS = 3`).
-
-```bash
-cp scripts/soar_responder.py /opt/xai-ids/soar_responder.py
-chmod +x /opt/xai-ids/soar_responder.py
-
-cat << 'EOF' > /etc/systemd/system/soar-responder.service
-[Unit]
-Description=Weaponization-Proof SOAR Responder (LXC 502)
-After=xai-ids-vneta.service
-Wants=xai-ids-vneta.service
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 -u /opt/xai-ids/soar_responder.py
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable --now soar-responder.service
-systemctl is-active soar-responder.service
-```
+3. **Pipeline Flow:**
+   * **Checkov** scans `terraform/` (fail-closed: blocks PRs with misconfigurations).
+   * **OpenTofu** runs `init`, `plan`, and `apply` against Proxmox over Tailscale.
+   * **Ansible** runs `ansible/harden_tenant.yml` to harden LXC `502` and creates the clean baseline snapshot:
+     ```bash
+     pct snapshot 502 hardened-baseline --description "Automated post-hardening baseline via GitHub Actions"
+     ```
+   * **SLSA Level 3** reusable workflow generates signed build provenance for release artifacts.
 
 ---
 
-### Phase 3: Enable eBPF Kernel-Level Runtime Enforcement (Tetragon)
+### Phase 3: Zero-Trust Workload Identity (SPIFFE / SPIRE `v1.11.2`)
 
-Install Cilium Tetragon `v1.8.0` and load the `fd_install` `TracingPolicy` to enforce kernel-level `SIGKILL` against unauthorized access to protected paths inside `LXC 502`.
+Install SPIRE on the Proxmox host and attest `LXC 502` under trust domain `proxmox.lab`:
 
 ```bash
-# Verify kernel BTF support
-ls -lh /sys/kernel/btf/vmlinux
-
-# Install Tetragon v1.8.0
+# 1. Install SPIRE v1.11.2
+mkdir -p /opt/spire
 cd /tmp
-curl -LO [https://github.com/cilium/tetragon/releases/download/v1.8.0/tetragon-v1.8.0-amd64.tar.gz](https://github.com/cilium/tetragon/releases/download/v1.8.0/tetragon-v1.8.0-amd64.tar.gz)
-tar -xvf tetragon-v1.8.0-amd64.tar.gz
-cd tetragon-v1.8.0-amd64
-./install.sh
+curl -sSLO [https://github.com/spiffe/spire/releases/download/v1.11.2/spire-1.11.2-linux-amd64-musl.tar.gz](https://github.com/spiffe/spire/releases/download/v1.11.2/spire-1.11.2-linux-amd64-musl.tar.gz)
+tar -xzf spire-1.11.2-linux-amd64-musl.tar.gz
+cp -r spire-1.11.2/* /opt/spire/
 
-# Deploy TracingPolicy
-mkdir -p /etc/tetragon/tetragon.tp.d
-cp /path/to/repo/policies/tetragon/enforce-secret-block.yaml /etc/tetragon/tetragon.tp.d/
+# 2. Start spire-server.service (trust_domain = "proxmox.lab") and verify
+systemctl enable --now spire-server.service
+systemctl is-active spire-server.service
 
-systemctl restart tetragon.service
-systemctl is-active tetragon.service
+# 3. Mint a join token for LXC 502 and register workload SVID
+TOKEN=$(/opt/spire/bin/spire-server token generate -spiffeID spiffe://proxmox.lab/node/lxc-502 | awk '/Token:/ {print $2}')
+
+/opt/spire/bin/spire-server entry create \
+  -parentID spiffe://proxmox.lab/node/lxc-502 \
+  -spiffeID spiffe://proxmox.lab/tenant-a/app \
+  -selector unix:uid:0
 ```
+
+*Start `spire-agent` inside `LXC 502` with `-joinToken "$TOKEN"`. Once running, `spire-agent` automatically rotates short-lived X.509 SVIDs indefinitely. Unauthenticated TLS clients are rejected with `SSL alert 116`.*
 
 ---
 
-### Phase 4: Deploy OpenBao (GitHub OIDC + Internal PKI)
+### Phase 4: Zero-Trust Secrets & Internal PKI (OpenBao `v2.7.3`)
 
-Deploy OpenBao `v2.7.3` with Raft storage, configure GitHub Actions JWT/OIDC authentication (zero static CI/CD tokens), and initialize an internal `proxmox.lab` Root CA.
+Deploy OpenBao with Raft storage, GitHub Actions OIDC/JWT authentication, and an internal `proxmox.lab` Root CA:
 
 ```bash
 # 1. Install OpenBao v2.7.3
@@ -156,7 +146,7 @@ chmod +x /usr/local/bin/bao
 # 2. Configure systemd service
 mkdir -p /etc/openbao /opt/openbao/data
 chmod 700 /opt/openbao/data
-cp /path/to/repo/policies/openbao/openbao.hcl /etc/openbao/openbao.hcl
+cp policies/openbao/openbao.hcl /etc/openbao/openbao.hcl
 
 cat << 'EOF' > /etc/systemd/system/openbao.service
 [Unit]
@@ -218,7 +208,94 @@ bao write pki/roles/proxmox-lab allowed_domains="proxmox.lab" allow_subdomains=t
 
 ---
 
-### Phase 5: Generate Live NIST 800-53 OSCAL 1.1.2 SSP
+### Phase 5: eBPF Kernel-Level Runtime Enforcement (Cilium Tetragon `v1.8.0`)
+
+Install Tetragon on the Proxmox host and load the `fd_install` `TracingPolicy` to enforce kernel-level `SIGKILL` against unauthorized access inside `LXC 502`:
+
+```bash
+ls -lh /sys/kernel/btf/vmlinux
+
+cd /tmp
+curl -LO [https://github.com/cilium/tetragon/releases/download/v1.8.0/tetragon-v1.8.0-amd64.tar.gz](https://github.com/cilium/tetragon/releases/download/v1.8.0/tetragon-v1.8.0-amd64.tar.gz)
+tar -xvf tetragon-v1.8.0-amd64.tar.gz
+cd tetragon-v1.8.0-amd64
+./install.sh
+
+mkdir -p /etc/tetragon/tetragon.tp.d
+cp /path/to/repo/policies/tetragon/enforce-secret-block.yaml /etc/tetragon/tetragon.tp.d/
+
+systemctl restart tetragon.service
+systemctl is-active tetragon.service
+```
+
+---
+
+### Phase 6: Live Deep-Learning Autoencoder XAI-IDS (`vnetA`)
+
+Deploy the `6 → 3 → 6` online Autoencoder (`scripts/dl_xai_ids.py`). It extracts 6 live traffic features in 5-second windows, trains for 250 epochs on baseline traffic, adapts to benign concept drift (`lr = 0.01`), freezes weights during anomalies, and writes per-feature reconstruction-error XAI to `/var/log/xai-ids-alerts.jsonl`:
+
+```bash
+mkdir -p /opt/xai-ids
+cp scripts/dl_xai_ids.py /opt/xai-ids/dl_xai_ids.py
+chmod +x /opt/xai-ids/dl_xai_ids.py
+
+cat << 'EOF' > /etc/systemd/system/xai-ids-vneta.service
+[Unit]
+Description=Live Deep-Learning Autoencoder XAI-IDS (vnetA)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /opt/xai-ids/dl_xai_ids.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now xai-ids-vneta.service
+systemctl is-active xai-ids-vneta.service
+```
+
+---
+
+### Phase 7: Weaponization-Proof SOAR Responder & Automated Forensics
+
+Deploy `scripts/soar_responder.py` to tail `/var/log/xai-ids-alerts.jsonl`, snapshot `LXC 502` on high-confidence alerts, and prevent self-DoS via a **3-layer circuit breaker** (60s cooldown gate, 3 actions/hour trip to `OPEN`, and a hard cap of 3 automated snapshots):
+
+```bash
+cp scripts/soar_responder.py /opt/xai-ids/soar_responder.py
+chmod +x /opt/xai-ids/soar_responder.py
+
+cat << 'EOF' > /etc/systemd/system/soar-responder.service
+[Unit]
+Description=Weaponization-Proof SOAR Responder (LXC 502)
+After=xai-ids-vneta.service
+Wants=xai-ids-vneta.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /opt/xai-ids/soar_responder.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now soar-responder.service
+systemctl is-active soar-responder.service
+```
+
+---
+
+### Phase 8: Continuous NIST 800-53 Rev. 5 OSCAL 1.1.2 SSP
+
+Deploy and run the live compliance evidence generator:
 
 ```bash
 cp scripts/generate_live_oscal_ssp.py /opt/xai-ids/generate_live_oscal_ssp.py
@@ -226,14 +303,14 @@ chmod +x /opt/xai-ids/generate_live_oscal_ssp.py
 python3 /opt/xai-ids/generate_live_oscal_ssp.py
 ```
 
-Outputs live runtime compliance evidence to `/var/log/proxmox-oscal-ssp.json`.
+Outputs machine-readable OSCAL 1.1.2 JSON to `/var/log/proxmox-oscal-ssp.json`.
 
 ---
 
 ## End-to-End Verification & Proof
 
 ### 1. Live Autoencoder XAI-IDS + SOAR Forensic Snapshot + Circuit Breaker
-Wait 18 seconds after starting `xai-ids-vneta.service` for Autoencoder warm-up, then run a 60-port scan against `LXC 502`:
+Wait 18 seconds after starting `xai-ids-vneta.service` for Autoencoder warm-up, then fire a 60-port scan against `LXC 502`:
 
 ```bash
 TARGET_IP=$(pct exec 502 -- ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
@@ -244,7 +321,7 @@ tail -n 1 /var/log/xai-ids-alerts.jsonl
 tail -n 2 /var/log/soar-audit.jsonl
 pct listsnapshot 502
 ```
-* **Verified Result:** `OnlineAutoencoder-6-3-6` flags the scan (`mse: 0.110639`, `anomaly_score: 616.47`), attributes `unique_dst_ports` (`56.8%`), `syn_ratio` (`20.3%`), and `pkt_count` (`14.0%`), triggers `FORENSIC_RESPONSE_EXECUTED` (`pct_snapshot:soar-...`), and suppresses repeat floods with `SUPPRESSED_COOLDOWN`.
+* **Verified Result:** `OnlineAutoencoder-6-3-6` flags the scan (`mse: 0.110639`, `anomaly_score: 616.47`), attributes `unique_dst_ports` (`56.8%`), `syn_ratio` (`20.3%`), and `pkt_count` (`14.0%`), triggers `FORENSIC_RESPONSE_EXECUTED` (`pct_snapshot:soar-...`), and blocks repeat floods with `SUPPRESSED_COOLDOWN`.
 
 ### 2. eBPF Kernel-Level `SIGKILL` Enforcement
 ```bash
