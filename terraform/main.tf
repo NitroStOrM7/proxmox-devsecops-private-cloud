@@ -51,7 +51,7 @@ resource "proxmox_virtual_environment_container" "tenant_iac_01" {
   node_name    = var.proxmox_node
   vm_id        = 502
   pool_id      = proxmox_virtual_environment_pool.tenant_a.id
-  unprivileged = false
+  unprivileged = true
 
   operating_system {
     template_file_id = var.lxc_template
