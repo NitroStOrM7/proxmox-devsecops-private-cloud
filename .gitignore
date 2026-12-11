@@ -1,0 +1,36 @@
+# OpenTofu / Terraform local files & sensitive state
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+override.tf
+override.tf.json
+.terraform.lock.hcl
+
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Secrets & environment variables
+.env
+.env.*
+*.pem
+*.key
+
+# Build artifacts & logs
+*.tar.gz
+*.log
+*.jsonl
+results_json.json
+oscal-assessment-results.json
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
