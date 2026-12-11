@@ -39,8 +39,9 @@ jobs:
 
       - name: Policy-as-Code Gate (Checkov)
         run: |
-          pip install checkov
-          checkov -d terraform --external-checks-dir policies --check CKV_PROXMOX_1,CKV_PROXMOX_2
+          python3 -m venv /tmp/checkov-venv
+          /tmp/checkov-venv/bin/pip install checkov
+          /tmp/checkov-venv/bin/checkov -d terraform --external-checks-dir policies --check CKV_PROXMOX_1,CKV_PROXMOX_2
 
   deploy-and-harden:
     name: Deploy & Harden via Tailscale
