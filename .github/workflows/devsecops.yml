@@ -1,0 +1,75 @@
+name: Proxmox DevSecOps Pipeline
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  security-gates:
+    name: Static Security & Lint Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Secret Scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+
+      - name: OpenTofu Format & Validate
+        working-directory: terraform
+        run: |
+          tofu fmt -check
+          tofu init -backend=false
+          tofu validate
+
+      - name: Run Ansible Lint
+        run: |
+          pip install ansible-lint
+          ansible-lint ansible/harden_tenant.yml
+
+  deploy-and-harden:
+    name: Deploy & Harden via Tailscale
+    needs: security-gates
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+
+      - name: OpenTofu Init & Apply
+        working-directory: terraform
+        env:
+          TF_VAR_proxmox_endpoint: "https://${{ secrets.PVE_HOST }}:8006/"
+          TF_VAR_proxmox_api_token: "root@pam!${{ secrets.PVE_TOKEN_NAME }}=${{ secrets.PVE_TOKEN_SECRET }}"
+          TF_VAR_proxmox_node: ${{ secrets.PVE_NODE }}
+        run: |
+          tofu init
+          tofu apply -auto-approve
+
+      - name: Run Ansible Hardening Playbook
+        env:
+          PVE_BASE_URL: "https://${{ secrets.PVE_HOST }}:8006/api2/json/nodes/${{ secrets.PVE_NODE }}/lxc/502"
+          PVE_AUTH_HEADER: "PVEAPIToken=root@pam!${{ secrets.PVE_TOKEN_NAME }}=${{ secrets.PVE_TOKEN_SECRET }}"
+        run: |
+          pip install ansible
+          ansible-playbook ansible/harden_tenant.yml
