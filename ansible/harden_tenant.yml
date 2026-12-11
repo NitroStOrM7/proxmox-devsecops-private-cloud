@@ -1,0 +1,68 @@
+---
+- name: Post-Provisioning Hardening for OpenTofu Tenant (LXC 502)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    pve_base_url: "{{ lookup('env', 'PVE_BASE_URL') }}"
+    pve_auth_header: "{{ lookup('env', 'PVE_AUTH_HEADER') }}"
+
+  tasks:
+    - name: Enforce default-deny inbound firewall on LXC 502
+      ansible.builtin.uri:
+        url: "{{ pve_base_url }}/firewall/options"
+        method: PUT
+        headers:
+          Authorization: "{{ pve_auth_header }}"
+        body_format: form-urlencoded
+        body:
+          enable: 1
+          policy_in: DROP
+          policy_out: ACCEPT
+        validate_certs: false
+      no_log: true
+
+    - name: Block inbound cross-tenant traffic from tenant-b (10.10.2.0/24)
+      ansible.builtin.uri:
+        url: "{{ pve_base_url }}/firewall/rules"
+        method: POST
+        headers:
+          Authorization: "{{ pve_auth_header }}"
+        body_format: form-urlencoded
+        body:
+          type: in
+          action: DROP
+          source: "10.10.2.0/24"
+          enable: 1
+          comment: "ANSIBLE-BLOCK-TENANT-B-IN"
+        validate_certs: false
+      no_log: true
+
+    - name: Block outbound cross-tenant traffic to tenant-b (10.10.2.0/24)
+      ansible.builtin.uri:
+        url: "{{ pve_base_url }}/firewall/rules"
+        method: POST
+        headers:
+          Authorization: "{{ pve_auth_header }}"
+        body_format: form-urlencoded
+        body:
+          type: out
+          action: DROP
+          dest: "10.10.2.0/24"
+          enable: 1
+          comment: "ANSIBLE-BLOCK-TENANT-B-OUT"
+        validate_certs: false
+      no_log: true
+
+    - name: Capture clean hardened-baseline snapshot
+      ansible.builtin.uri:
+        url: "{{ pve_base_url }}/snapshot"
+        method: POST
+        headers:
+          Authorization: "{{ pve_auth_header }}"
+        body_format: form-urlencoded
+        body:
+          snapname: "hardened-baseline"
+          description: "Automated post-hardening baseline via GitHub Actions"
+        validate_certs: false
+      no_log: true
