@@ -16,7 +16,7 @@ An end-to-end, production-style **DevSecOps private cloud** built on **Proxmox V
 | **Supply-Chain Security** | Reusable workflow (`slsa-attest.yml`) + `gh attestation verify` | Signs IaC bundles at **SLSA Build L3** and cryptographically verifies before deploy |
 | **Workload Identity** | SPIFFE / SPIRE `v1.11.2` (`spiffe://proxmox.lab`) + `systemd` | Auto-rotating 1-hour X.509 SVIDs and enforced mTLS with zero static secrets |
 | **Runtime Defense** | Ansible hardening + drift remediation + forensic snapshots | Automatically neutralizes unauthorized firewall changes and preserves forensic state |
-| **Behavioral IDS (XAI)** | Python 3 + `tcpdump` sensor (`xai-ids-vneta.service`) | Scores live `vnetA` traffic windows and logs feature-level anomaly attributions to JSONL |
+| **Behavioral IDS (XAI)** | `scripts/vneta_ids.py` + `tcpdump` (`xai-ids-vneta.service`) | Scores live `vnetA` traffic windows and logs feature-level anomaly attributions to JSONL |
 
 ---
 
@@ -26,17 +26,21 @@ An end-to-end, production-style **DevSecOps private cloud** built on **Proxmox V
 .
 ├── .github/
 │   └── workflows/
-│       ├── devsecops.yml          # Main CI/CD: Lint, Checkov, OSCAL, SLSA Verify, Deploy
-│       └── slsa-attest.yml        # Isolated reusable workflow for SLSA L3 signing
+│       ├── devsecops.yml              # Main CI/CD: Lint, Checkov, OSCAL, SLSA Verify, Deploy
+│       └── slsa-attest.yml            # Isolated reusable workflow for SLSA L3 signing
 ├── terraform/
-│   └── main.tf                    # OpenTofu config (Neon PG backend + LXC 502)
+│   ├── main.tf                        # OpenTofu config (Neon PG backend + LXC 502)
+│   └── variables.tf                   # Input variable definitions
 ├── ansible/
-│   └── harden_tenant.yml          # Baseline tenant firewall rules & hardening
+│   └── harden_tenant.yml              # Baseline tenant firewall rules & hardening
 ├── policies/
-│   ├── proxmox_unprivileged.py    # CKV_PROXMOX_1 (NIST AC-6: enforce unprivileged LXC)
-│   └── proxmox_firewall.py        # CKV_PROXMOX_2 (NIST SC-7: enforce firewall enabled)
+│   ├── proxmox_unprivileged.yaml      # CKV_PROXMOX_1 (NIST AC-6: enforce unprivileged LXC)
+│   └── proxmox_firewall.yaml          # CKV_PROXMOX_2 (NIST SC-7: enforce firewall enabled)
 ├── scripts/
-│   └── checkov_to_oscal.py        # Converts Checkov JSON to NIST OSCAL 1.1.2 JSON
+│   ├── checkov_to_oscal.py            # Converts Checkov JSON to NIST OSCAL 1.1.2 JSON
+│   └── vneta_ids.py                   # Explainable ML IDS sensor for vnetA
+├── .gitignore
+├── LICENSE
 └── README.md
 ```
 
@@ -272,86 +276,14 @@ kill $SRV_PID 2>/dev/null || true
 
 ### Phase 5: Explainable ML Intrusion Detection (XAI-IDS) on `vnetA`
 
-To close the gap between static firewall drift checks and behavioral threats, `/opt/xai-ids/vneta_ids.py` monitors live traffic on the `vnetA` SDN bridge in 5-second windows, learns a baseline distribution, computes standardized per-feature reconstruction errors (`pkt_count`, `byte_vol`, `avg_pkt_len`, `unique_dst_ports`, `syn_ratio`), and logs structured JSONL alerts to `/var/log/xai-ids-alerts.jsonl`.
+To close the gap between static firewall drift checks and behavioral threats, `scripts/vneta_ids.py` monitors live traffic on the `vnetA` SDN bridge in 5-second windows, learns a baseline distribution, computes standardized per-feature reconstruction errors (`pkt_count`, `byte_vol`, `avg_pkt_len`, `unique_dst_ports`, `syn_ratio`), and logs structured JSONL alerts to `/var/log/xai-ids-alerts.jsonl`.
 
 #### 1. Deploy the Sensor & Enable `systemd` Service
 Run in your **Proxmox VE Host Shell**:
 ```bash
 mkdir -p /opt/xai-ids
-
-cat << 'EOF' > /opt/xai-ids/vneta_ids.py
-#!/usr/bin/env python3
-import subprocess, time, math, json, re, sys
-
-IFACE = sys.argv[1] if len(sys.argv) > 1 else "vnetA"
-WINDOW_SEC = 5
-BASELINE_WINDOWS = 3
-THRESHOLD = 30.0
-FEATURES = ["pkt_count", "byte_vol", "avg_pkt_len", "unique_dst_ports", "syn_ratio"]
-
-def parse_line(line):
-    length_m = re.search(r"length (\d+)", line)
-    pkt_len = int(length_m.group(1)) if length_m else 64
-    is_syn = 1 if "Flags [S]" in line else 0
-    port_m = re.search(r"> [0-9a-fA-F.:]+\.(\d+):", line)
-    dst_port = port_m.group(1) if port_m else "0"
-    return pkt_len, is_syn, dst_port
-
-def compute_features(pkts):
-    n = len(pkts)
-    if n == 0:
-        return [0.0, 0.0, 0.0, 0.0, 0.0]
-    total_bytes = sum(p[0] for p in pkts)
-    avg_len = total_bytes / n
-    uniq_ports = len(set(p[2] for p in pkts))
-    syn_ratio = sum(p[1] for p in pkts) / n
-    return [float(n), float(total_bytes), avg_len, float(uniq_ports), syn_ratio]
-
-proc = subprocess.Popen(
-    ["tcpdump", "-i", IFACE, "-l", "-n", "-q", "-tt"],
-    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
-)
-
-baseline, mean, std = [], None, None
-window_start, pkts = time.time(), []
-
-try:
-    for line in proc.stdout:
-        pkts.append(parse_line(line))
-        now = time.time()
-        if now - window_start >= WINDOW_SEC:
-            vec = compute_features(pkts)
-            pkts, window_start = [], now
-
-            if len(baseline) < BASELINE_WINDOWS:
-                baseline.append(vec)
-                if len(baseline) == BASELINE_WINDOWS:
-                    mean = [sum(r[i] for r in baseline)/BASELINE_WINDOWS for i in range(len(FEATURES))]
-                    std = [max(math.sqrt(sum((r[i]-mean[i])**2 for r in baseline)/BASELINE_WINDOWS), 1.0) for i in range(len(FEATURES))]
-                continue
-
-            errors = [abs(vec[i] - mean[i]) / std[i] for i in range(len(FEATURES))]
-            score = math.sqrt(sum(e**2 for e in errors))
-            total_err = sum(errors) or 1.0
-            attributions = sorted(
-                [(FEATURES[i], round((errors[i] / total_err) * 100, 1), round(vec[i], 2)) for i in range(len(FEATURES))],
-                key=lambda x: x[1], reverse=True
-            )
-
-            if score >= THRESHOLD:
-                alert = {
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "interface": IFACE,
-                    "anomaly_score": round(score, 2),
-                    "threshold": THRESHOLD,
-                    "top_xai_features": [{"feature": f, "contribution_pct": pct, "observed": val} for f, pct, val in attributions[:3]]
-                }
-                with open("/var/log/xai-ids-alerts.jsonl", "a") as f:
-                    f.write(json.dumps(alert) + "\n")
-except KeyboardInterrupt:
-    proc.terminate()
-EOF
-
+curl -sSL [https://raw.githubusercontent.com/NitroStOrM7/proxmox-devsecops-private-cloud/main/scripts/vneta_ids.py](https://raw.githubusercontent.com/NitroStOrM7/proxmox-devsecops-private-cloud/main/scripts/vneta_ids.py) \
+  -o /opt/xai-ids/vneta_ids.py
 chmod +x /opt/xai-ids/vneta_ids.py
 
 cat << 'EOF' > /etc/systemd/system/xai-ids-vneta.service
