@@ -99,23 +99,3 @@ resource "proxmox_virtual_environment_container" "tenant_iac_01" {
     ]
   }
 }
-  }
-
-  initialization {
-    hostname = "tenant-iac-01"
-    ip_config {
-      ipv4 {
-        address = "10.10.1.20/24"
-        gateway = "10.10.1.1"
-      }
-    }
-  }
-
-  # Prevents reactive auto-scaling from fighting declarative IaC plans
-  lifecycle {
-    ignore_changes = [
-      cpu,
-      memory,
-    ]
-  }
-}
