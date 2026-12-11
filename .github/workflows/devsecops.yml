@@ -37,11 +37,24 @@ jobs:
           pip install ansible-lint
           ansible-lint ansible/harden_tenant.yml
 
-      - name: Policy-as-Code Gate (Checkov)
+      - name: Policy-as-Code Gate (Checkov + OSCAL)
         run: |
           python3 -m venv /tmp/checkov-venv
           /tmp/checkov-venv/bin/pip install checkov
-          /tmp/checkov-venv/bin/checkov -d terraform --external-checks-dir policies --check CKV_PROXMOX_1,CKV_PROXMOX_2
+          set +e
+          /tmp/checkov-venv/bin/checkov -d terraform --external-checks-dir policies --check CKV_PROXMOX_1,CKV_PROXMOX_2 -o cli -o json --output-file-path console,.
+          CHECKOV_EXIT=$?
+          set -e
+          python3 scripts/checkov_to_oscal.py results_json.json oscal-assessment-results.json
+          exit $CHECKOV_EXIT
+
+      - name: Upload OSCAL Compliance Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oscal-assessment-results
+          path: oscal-assessment-results.json
+          if-no-files-found: warn
 
   deploy-and-harden:
     name: Deploy & Harden via Tailscale
