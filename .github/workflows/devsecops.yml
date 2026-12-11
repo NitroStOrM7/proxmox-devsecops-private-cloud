@@ -56,9 +56,30 @@ jobs:
           path: oscal-assessment-results.json
           if-no-files-found: warn
 
+      - name: Package IaC & Hardening Bundle
+        run: tar -czf proxmox-iac-bundle.tar.gz terraform/ ansible/ policies/
+
+      - name: Upload IaC Bundle for SLSA Attestation
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxmox-iac-bundle
+          path: proxmox-iac-bundle.tar.gz
+
+  slsa-provenance:
+    name: Sign SLSA L3 Provenance
+    needs: security-gates
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    uses: ./.github/workflows/slsa-attest.yml
+    with:
+      artifact-name: proxmox-iac-bundle
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
+
   deploy-and-harden:
     name: Deploy & Harden via Tailscale
-    needs: security-gates
+    needs: [security-gates, slsa-provenance]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
