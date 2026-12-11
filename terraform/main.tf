@@ -14,10 +14,10 @@ provider "proxmox" {
 }
 
 resource "proxmox_virtual_environment_container" "tenant_iac_01" {
-  description = "Managed declaratively via GitHub Actions + OpenTofu"
-  node_name   = var.proxmox_node
-  vm_id       = 502
-  pool_id     = "tenant-a"
+  description  = "Managed declaratively via GitHub Actions + OpenTofu"
+  node_name    = var.proxmox_node
+  vm_id        = 502
+  pool_id      = "tenant-a"
   unprivileged = true
 
   operating_system {
