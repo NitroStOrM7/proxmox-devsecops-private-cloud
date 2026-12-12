@@ -1,12 +1,3 @@
-#!/usr/bin/env python3
-"""
-Live Deep-Learning Autoencoder XAI-IDS (6 -> 3 -> 6) for Proxmox SDN (vnetA).
-- Pure-Python online Autoencoder with exact backpropagation
-- Automated concept-drift adaptation on benign windows (frozen on attacks)
-- Per-feature squared reconstruction-error XAI attribution
-- Feeds /var/log/xai-ids-alerts.jsonl for SOAR Responder integration
-"""
-
 import json
 import math
 import random
@@ -80,6 +71,19 @@ class OnlineAutoencoder:
             for i in range(self.in_dim):
                 self.W1[j][i] -= lr * d_hid[j] * x[i]
             self.b1[j] -= lr * d_hid[j]
+        if getattr(self, "golden_W1", None) is not None:
+            for k in range(self.in_dim):
+                for j in range(self.hid_dim):
+                    g = self.golden_W2[k][j]
+                    self.W2[k][j] = max(g - 0.15, min(g + 0.15, self.W2[k][j]))
+                gb = self.golden_b2[k]
+                self.b2[k] = max(gb - 0.15, min(gb + 0.15, self.b2[k]))
+            for j in range(self.hid_dim):
+                for i in range(self.in_dim):
+                    g = self.golden_W1[j][i]
+                    self.W1[j][i] = max(g - 0.15, min(g + 0.15, self.W1[j][i]))
+                gb = self.golden_b1[j]
+                self.b1[j] = max(gb - 0.15, min(gb + 0.15, self.b1[j]))
 
 
 def extract_features(pkts, byte_vol, src_ips, dst_ports, syn_pkts) -> tuple[list[float], list[float]]:
@@ -148,6 +152,10 @@ def main():
                         ae.train_step(sample, lr=0.12)
                 mses = [ae.reconstruction_errors(s)[0] for s in baseline_samples]
                 baseline_mse = max(0.0015, (sum(mses) / len(mses)) * 4.0)
+                ae.golden_W1 = [row[:] for row in ae.W1]
+                ae.golden_b1 = ae.b1[:]
+                ae.golden_W2 = [row[:] for row in ae.W2]
+                ae.golden_b2 = ae.b2[:]
                 trained = True
                 print(f"[*] Autoencoder trained! Dynamic MSE threshold={baseline_mse:.6f}", flush=True)
         else:
@@ -182,8 +190,8 @@ def main():
                 print(f"[DL-XAI-ALERT] {json.dumps(alert)}", flush=True)
                 with open(ALERT_LOG, "a", encoding="utf-8") as f:
                     f.write(json.dumps(alert) + "\n")
-            else:
-                # Automated concept-drift adaptation on benign traffic only
+            elif score < 12.0:
+                # Anti-poisoning safe-margin gate (0.4x threshold): freeze updates in gray zone
                 ae.train_step(x, lr=0.01)
 
         # Reset window
